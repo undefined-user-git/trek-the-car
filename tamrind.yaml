@@ -1,0 +1,248 @@
+name: Team-scoped Hash Sync to Azure Blob (MD5 + metadata)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+
+    env:
+      STORAGE_ACCOUNT: ${{ secrets.STORAGE_ACCOUNT }}
+      CONNECTION_STRING: ${{ secrets.CONNECTION_STRING }}
+      CONTAINER_NAME: ${{ secrets.CONTAINER_NAME }}
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup tooling
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: sudo apt-get update && sudo apt-get install -y jq
+
+      - name: Login to Azure
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDS }}
+
+      # 1) Detect exactly one team folder under documents/
+      - name: Detect team folder
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t teams < <(find documents -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
+          if [[ ${#teams[@]} -eq 0 ]]; then
+            echo "No team folder under documents/ — nothing to do."
+            exit 0
+          fi
+          if [[ ${#teams[@]} -gt 1 ]]; then
+            echo "❌ Found multiple team folders: ${teams[*]}. Expected exactly 1. Failing."
+            exit 1
+          fi
+          team="${teams[0]}"
+          slug=$(echo "$team" | tr '[:upper:]' '[:lower:]' | tr '-' '_')
+          echo "team=$team" >> $GITHUB_OUTPUT
+          echo "team_slug=$slug" >> $GITHUB_OUTPUT
+          echo "Detected team: $team (slug: $slug)"
+
+      # 2) Build local desired state (blob name, path, base64-md5, isPublic, securitygroupids)
+      - name: Build local file map (base64 MD5)
+        id: local
+        shell: bash
+        run: |
+          set -euo pipefail
+          team="${{ steps.detect.outputs.team }}"
+          slug="${{ steps.detect.outputs.team_slug }}"
+
+          # collect files (exclude metadata.yaml)
+          mapfile -d '' files < <(git ls-files -z "documents/${team}/public/**" "documents/${team}/private/**" ':!:**/metadata.yaml' || true)
+
+          # detect private files and require metadata if any exist
+          has_private=0
+          for f in "${files[@]}"; do
+            if [[ "$f" == "documents/${team}/private/"* ]]; then has_private=1; break; fi
+          done
+
+          meta_file="documents/${team}/private/metadata.yaml"
+          ids_json="[]"
+          if [[ $has_private -eq 1 ]]; then
+            if [[ ! -f "$meta_file" ]]; then
+              echo "❌ Found private files but missing $meta_file. Failing."
+              exit 1
+            fi
+            ids_json=$(python3 - <<PY
+              import yaml,json
+              data=yaml.safe_load(open("$meta_file")) or {}
+              ids=[str(x) for x in (data.get("securitygroupids") or [])]
+              print(json.dumps(ids, separators=(',',':')))
+              PY
+              )
+          fi
+
+          # start local.json as empty array
+          echo "[]" > local.json
+
+          # helper: compute base64 md5 per file
+          for f in "${files[@]}"; do
+            [[ -z "$f" ]] && continue
+            base="$(basename "$f")"
+            if [[ "$f" == "documents/${team}/public/"* ]]; then
+              scope="public"; ispub="true"
+            else
+              scope="private"; ispub="false"
+            fi
+            blob="${slug}_${scope}_${base}"
+
+            md5_b64=$(python3 - <<PY
+                import sys,hashlib,base64
+                p=sys.argv[1]
+                with open(p,'rb') as fh:
+                  h=hashlib.md5(fh.read()).digest()
+                print(base64.b64encode(h).decode())
+                PY
+                "$f")
+
+            # append element with securitygroupids for private files
+            if [[ "$ispub" == "true" ]]; then
+              jq --arg p "$f" --arg b "$blob" --arg md5 "$md5_b64" --arg ispub "$ispub" \
+                 '. + [{path:$p, blob:$b, md5:$md5, isPublic:($ispub=="true"), securitygroupids:[]}]' local.json > local.tmp && mv local.tmp local.json
+            else
+              jq --arg p "$f" --arg b "$blob" --arg md5 "$md5_b64" --arg ispub "$ispub" --argjson ids "$ids_json" \
+                 '. + [{path:$p, blob:$b, md5:$md5, isPublic:($ispub=="true"), securitygroupids:$ids}]' local.json > local.tmp && mv local.tmp local.json
+            fi
+          done
+
+          echo "Built local.json with $(jq length local.json) items"
+          echo "::set-output name=local_count::$(jq length local.json)"
+
+      # 3) Fetch remote blobs for this team prefix only
+      - name: List blobs for team prefix
+        id: remote
+        shell: bash
+        env:
+          STORAGE_ACCOUNT: ${{ secrets.STORAGE_ACCOUNT }}
+          CONNECTION_STRING: ${{ secrets.CONNECTION_STRING }}
+          CONTAINER_NAME: ${{ secrets.CONTAINER_NAME }}
+        run: |
+          set -euo pipefail
+          prefix="${{ steps.detect.outputs.team_slug }}_"
+          az storage blob list \
+            --account-name "$STORAGE_ACCOUNT" \
+            --container-name "$CONTAINER_NAME" \
+            --connection-string "$CONNECTION_STRING" \
+            --prefix "$prefix" \
+            --query '[].{name:name, md5:properties.contentSettings.contentMd5, metadata:metadata}' \
+            -o json > remote.json || echo "[]" > remote.json
+          echo "Fetched $(jq length remote.json) remote blobs for prefix $prefix"
+          echo "::set-output name=remote_count::$(jq length remote.json)"
+
+      # 4) Upload changed/missing files and ensure metadata
+      - name: Upload changed or fix metadata
+        shell: bash
+        env:
+          STORAGE_ACCOUNT: ${{ secrets.STORAGE_ACCOUNT }}
+          CONNECTION_STRING: ${{ secrets.CONNECTION_STRING }}
+          CONTAINER_NAME: ${{ secrets.CONTAINER_NAME }}
+        run: |
+          set -euo pipefail
+
+          # iterate local items
+          jq -c '.[]' local.json | while read -r item; do
+            path=$(echo "$item" | jq -r '.path')
+            blob=$(echo "$item" | jq -r '.blob')
+            md5=$(echo "$item" | jq -r '.md5')
+            isPublic=$(echo "$item" | jq -r '.isPublic')
+            ids_json=$(echo "$item" | jq -c '.securitygroupids')
+
+            remote_md5=$(jq -r --arg b "$blob" '.[] | select(.name==$b) | .md5 // ""' remote.json)
+            remote_meta_ispublic=$(jq -r --arg b "$blob" '.[] | select(.name==$b) | (.metadata.isPublic // .metadata.ispublic) // ""' remote.json)
+            remote_meta_ids=$(jq -r --arg b "$blob" '.[] | select(.name==$b) | (.metadata.securitygroupids // "")' remote.json)
+
+            if [[ "$md5" != "$remote_md5" || -z "$remote_md5" ]]; then
+              echo "⬆️ Uploading (new/changed): $path -> $blob"
+              if [[ "$isPublic" == "true" ]]; then
+                az storage blob upload \
+                  --account-name "$STORAGE_ACCOUNT" \
+                  --container-name "$CONTAINER_NAME" \
+                  --name "$blob" \
+                  --file "$path" \
+                  --overwrite \
+                  --content-md5 "$md5" \
+                  --validate-content \
+                  --metadata isPublic=true \
+                  --connection-string "$CONNECTION_STRING" \
+                  --auth-mode key -o none
+              else
+                # private: ids_json must be present (guaranteed earlier)
+                az storage blob upload \
+                  --account-name "$STORAGE_ACCOUNT" \
+                  --container-name "$CONTAINER_NAME" \
+                  --name "$blob" \
+                  --file "$path" \
+                  --overwrite \
+                  --content-md5 "$md5" \
+                  --validate-content \
+                  --metadata isPublic=false securitygroupids="$ids_json" \
+                  --connection-string "$CONNECTION_STRING" \
+                  --auth-mode key -o none
+              fi
+            else
+              # content same — check metadata drift and fix if necessary
+              if [[ "$isPublic" == "true" ]]; then
+                # public should have no securitygroupids and isPublic true
+                if [[ "${remote_meta_ispublic,,}" != "true" || -n "$remote_meta_ids" ]]; then
+                  echo "🛠 Fixing metadata to public for $blob"
+                  az storage blob metadata update \
+                    --account-name "$STORAGE_ACCOUNT" \
+                    --container-name "$CONTAINER_NAME" \
+                    --name "$blob" \
+                    --metadata isPublic=true \
+                    --connection-string "$CONNECTION_STRING" \
+                    --auth-mode key -o none
+                fi
+              else
+                # private: enforce isPublic=false and exact securitygroupids string
+                # normalize remote ids JSON for comparison
+                if [[ "$remote_meta_ispublic" != "false" || "$remote_meta_ids" != "$ids_json" ]]; then
+                  echo "🛠 Fixing metadata to private+IDs for $blob"
+                  az storage blob metadata update \
+                    --account-name "$STORAGE_ACCOUNT" \
+                    --container-name "$CONTAINER_NAME" \
+                    --name "$blob" \
+                    --metadata isPublic=false securitygroupids="$ids_json" \
+                    --connection-string "$CONNECTION_STRING" \
+                    --auth-mode key -o none
+                fi
+              fi
+            fi
+          done
+
+      # 5) Delete stale blobs (only within team prefix)
+      - name: Delete stale blobs
+        shell: bash
+        env:
+          STORAGE_ACCOUNT: ${{ secrets.STORAGE_ACCOUNT }}
+          CONNECTION_STRING: ${{ secrets.CONNECTION_STRING }}
+          CONTAINER_NAME: ${{ secrets.CONTAINER_NAME }}
+        run: |
+          set -euo pipefail
+          # build local blob set
+          jq -r '.[].blob' local.json | sort > local_blobs.txt
+          jq -r '.[].name' remote.json | sort > remote_blobs.txt || true
+
+          # blobs in remote but not in local => stale
+          comm -23 remote_blobs.txt local_blobs.txt | while read -r blob; do
+            [[ -z "$blob" ]] && continue
+            echo "🗑 Deleting stale blob: $blob"
+            az storage blob delete \
+              --account-name "$STORAGE_ACCOUNT" \
+              --container-name "$CONTAINER_NAME" \
+              --name "$blob" \
+              --connection-string "$CONNECTION_STRING" \
+              --auth-mode key -o none || true
+          done
